@@ -1,0 +1,16 @@
+services:
+  h3-drill:
+    build: .
+    image: h3-line-switch-drill:latest
+    container_name: h3-line-switch-drill
+    ports:
+      - "8000:8000"
+      # The drill client and the HTTP/3 server talk over the container's
+      # loopback, so UDP 4433 does not have to be published to the host.
+      # Publish it anyway for packet-level inspection from the host.
+      - "4433:4433/udp"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

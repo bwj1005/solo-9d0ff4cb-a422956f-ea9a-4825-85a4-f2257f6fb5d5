@@ -1,0 +1,6 @@
+# Pinned to the versions used for the local verification run.
+fastapi==0.165.2
+uvicorn[standard]==0.55.0
+aioquic==1.9.3
+cryptography==51.0.1
+pydantic==2.14.4
