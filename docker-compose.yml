@@ -3,6 +3,12 @@ services:
     build: .
     image: h3-line-switch-drill:latest
     container_name: h3-line-switch-drill
+    environment:
+      # Session-ticket registries and receipts live here so that
+      # `docker compose restart` keeps recognizing still-valid tickets.
+      H3_DRILL_STATE_DIR: /srv/data
+    volumes:
+      - h3-drill-data:/srv/data
     ports:
       - "8000:8000"
       # The drill client and the HTTP/3 server talk over the container's
@@ -14,3 +20,6 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+volumes:
+  h3-drill-data:

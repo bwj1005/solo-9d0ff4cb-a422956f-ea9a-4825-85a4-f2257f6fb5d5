@@ -4,3 +4,4 @@ __pycache__/
 app/certs/*.pem
 .pytest_cache/
 *.log
+data/

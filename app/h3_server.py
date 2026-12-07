@@ -14,17 +14,25 @@ from typing import Optional
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import DataReceived, HeadersReceived
-from aioquic.quic.events import QuicEvent
+from aioquic.quic.events import HandshakeCompleted, QuicEvent
 
+from .resumption import ResumptionStore
 from .state import DrillStore
 
 UPLOAD_PATH = "/upload"
 
 
 class UploadH3Protocol(QuicConnectionProtocol):
-    def __init__(self, *args, store: DrillStore, **kwargs) -> None:
+    def __init__(
+        self,
+        *args,
+        store: DrillStore,
+        resumption: Optional[ResumptionStore] = None,
+        **kwargs,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._store = store
+        self._resumption = resumption
         self._http = H3Connection(self._quic)
         # Source port of the datagram currently being processed.
         self._current_src_port: Optional[int] = None
@@ -43,6 +51,15 @@ class UploadH3Protocol(QuicConnectionProtocol):
     # -- QUIC events ----------------------------------------------------------
 
     def quic_event_received(self, event: QuicEvent) -> None:
+        if isinstance(event, HandshakeCompleted) and self._resumption is not None:
+            # The control plane reports resumption from the actual handshake
+            # outcome, on both ends.
+            self._resumption.note_server_handshake(
+                session_resumed=event.session_resumed,
+                alpn_protocol=event.alpn_protocol,
+                cipher_suite=int(event.cipher_suite),
+                connection_id_hex=self._quic.host_cid.hex(),
+            )
         for http_event in self._http.handle_event(event):
             if isinstance(http_event, HeadersReceived):
                 self._handle_headers(http_event)

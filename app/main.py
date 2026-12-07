@@ -22,6 +22,12 @@ from pydantic import BaseModel, Field
 
 from .drill import SERVER_PORT, DrillParams, DrillRunner
 from .h3_server import UploadH3Protocol
+from .resumption import (
+    UnknownReceiptError,
+    perform_handshake,
+    perform_upload,
+    resumption_store,
+)
 from .state import store
 
 CERT_DIR = Path(__file__).parent / "certs"
@@ -99,6 +105,33 @@ class ResetResponse(BaseModel):
     phase: str
 
 
+class ResumptionHandshakeRequest(BaseModel):
+    ticket_ttl_seconds: int = Field(
+        default=300,
+        ge=5,
+        le=86400,
+        description=(
+            "Session ticket retention in seconds, counted from issuance on "
+            "the wall clock — tickets keep expiring while the service is down"
+        ),
+    )
+
+
+class ResumptionUploadRequest(BaseModel):
+    receipt_id: str = Field(
+        min_length=6, max_length=64,
+        description="Receipt id returned by POST /resumption/handshake",
+    )
+    file_size: int = Field(
+        default=64 * 1024, ge=4096, le=1024 * 1024,
+        description="Sample diagnostics package size in bytes",
+    )
+    chunk_size: int = Field(
+        default=8 * 1024, ge=1024, le=64 * 1024,
+        description="Bytes per upload chunk",
+    )
+
+
 async def _run_drill(req: DrillRequest, drill_id: str) -> None:
     params = DrillParams(
         file_size=req.file_size,
@@ -120,6 +153,7 @@ async def _run_drill(req: DrillRequest, drill_id: str) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_self_signed_cert()
+    resumption_store.load()
     configuration = QuicConfiguration(
         is_client=False,
         alpn_protocols=["h3"],
@@ -131,8 +165,12 @@ async def lifespan(app: FastAPI):
         SERVER_PORT,
         configuration=configuration,
         create_protocol=lambda *args, **kwargs: UploadH3Protocol(
-            *args, store=store, **kwargs
+            *args, store=store, resumption=resumption_store, **kwargs
         ),
+        # QUIC session resumption: issued tickets are persisted so they are
+        # still recognized after a service restart.
+        session_ticket_handler=resumption_store.session_ticket_handler,
+        session_ticket_fetcher=resumption_store.session_ticket_fetcher,
     )
     app.state.quic_server = quic_server
     try:
@@ -147,8 +185,10 @@ app = FastAPI(
         "本地演练：诊断包经 HTTP/3 上传途中切换到第二条 UDP 源端口线路，"
         "服务端按源端口统计后续字节并核对 SHA-256；可模拟新线双向断流、"
         "超时判定失败并回退旧线继续原上传。"
+        "另含 QUIC 会话恢复演练：签发票据→两端落库→重启服务→凭回执上传，"
+        "按真实握手结果报告恢复或完整握手。"
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -162,6 +202,11 @@ async def root() -> dict:
         "service": "h3-line-switch-drill",
         "docs": "/docs",
         "h3_endpoint": f"127.0.0.1:{SERVER_PORT}/upload",
+        "resumption": {
+            "handshake": "POST /resumption/handshake",
+            "upload": "POST /resumption/upload",
+            "status": "GET /resumption/status",
+        },
     }
 
 
@@ -193,3 +238,73 @@ async def reset_drill() -> ResetResponse:
         raise HTTPException(status_code=409, detail="a drill is currently running")
     store.reset()
     return ResetResponse(reset=True, phase=store.snapshot()["phase"])
+
+
+# -- QUIC session resumption drill --------------------------------------------
+#
+# Flow: POST /resumption/handshake (operator sets the ticket TTL) -> restart
+# the service -> POST /resumption/upload with the original receipt.  The
+# upload reports whether the session was actually resumed.
+
+_resumption_lock = asyncio.Lock()
+
+
+@app.post("/resumption/handshake", tags=["resumption"], status_code=201)
+async def resumption_handshake(req: ResumptionHandshakeRequest) -> dict:
+    """Run a real full handshake and issue a session ticket.
+
+    The receipt is returned only after the client received the ticket and
+    both ends verifiably persisted their restart data to disk.
+    """
+    async with _resumption_lock:
+        try:
+            return await perform_handshake(
+                resumption_store, req.ticket_ttl_seconds
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502, detail=f"handshake drill failed: {exc!r}"
+            ) from exc
+
+
+@app.post("/resumption/upload", tags=["resumption"])
+async def resumption_upload(req: ResumptionUploadRequest) -> dict:
+    """Run a real HTTP/3 sample upload against a previously issued receipt.
+
+    A still-valid ticket resumes the session; an expired or unknown ticket
+    falls back to a full handshake.  Both paths complete the upload, verify
+    SHA-256, and report the actual handshake outcome.
+    """
+    async with _resumption_lock:
+        try:
+            return await perform_upload(
+                resumption_store,
+                receipt_id=req.receipt_id,
+                file_size=req.file_size,
+                chunk_size=req.chunk_size,
+            )
+        except UnknownReceiptError:
+            raise HTTPException(
+                status_code=404, detail=f"unknown receipt_id: {req.receipt_id}"
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502, detail=f"resumption upload failed: {exc!r}"
+            ) from exc
+
+
+@app.get("/resumption/status", tags=["resumption"])
+async def resumption_status() -> dict:
+    """Receipts, ticket registries (redacted) and the latest results."""
+    return resumption_store.status()
+
+
+@app.post("/resumption/reset", tags=["resumption"])
+async def resumption_reset() -> dict:
+    """Clear all receipts and ticket registries, including the files on disk."""
+    if _resumption_lock.locked():
+        raise HTTPException(
+            status_code=409, detail="a resumption operation is currently running"
+        )
+    cleared = resumption_store.reset()
+    return {"reset": True, "cleared": cleared}
